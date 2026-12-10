@@ -18,6 +18,7 @@ let running=false, busy=false, controller=null, scheduled=false, normalizing=fal
 const selected=new Map();
 const expandedChats=new Set();
 const cached=new WeakMap();
+const processedOutputs=new WeakMap();
 const renderedCards=new WeakMap();
 const frameCleanups=new WeakMap(),parkedCards=new WeakMap();
 let lazyViewport=null, lazyScheduled=false;
@@ -72,6 +73,53 @@ function normalizeMetadataText(text,p){
     }
     return text;
 }
+// Process the completed model message itself, not just the generation end notification.
+// Repeated receipt/render events for the same swipe must not apply non-idempotent rules twice.
+function outputSignature(p){return JSON.stringify([fieldSignature(p),p.fields.map(f=>f.on),outputRules(p)])}
+function rememberOutput(m,p,input,output,pendingRender=false){
+    let records=processedOutputs.get(m);
+    if(!records){records=new Map();processedOutputs.set(m,records)}
+    const record={signature:outputSignature(p),input,output,pendingRender};
+    records.set(m.swipe_id??0,record);
+    return record;
+}
+function normalizeIncoming(m,p){
+    if(!m||m.is_user||m.is_system||typeof m.mes!=='string'||!outputRules(p).length)return false;
+    const raw=m.mes,previous=processedOutputs.get(m)?.get(m.swipe_id??0),signature=outputSignature(p);
+    let next;
+    if(previous?.signature===signature&&raw===previous.output)return false;
+    if(previous?.signature===signature&&raw===previous.input)next=previous.output;
+    else next=normalizeMetadataText(raw,p);
+    rememberOutput(m,p,raw,next,next!==raw);
+    if(next===raw)return false;
+    m.mes=next;
+    if(Array.isArray(m.swipes)&&m.swipe_id!=null)m.swipes[m.swipe_id]=next;
+    cached.delete(m);
+    return true;
+}
+function normalizeReceived(id,type,rendered=false){
+    if(!enabled()||type==='first_message'||type==='impersonate'||type==='quiet')return false;
+    // Render events can also be emitted while loading history; only use them for generation
+    // or when a matching receipt already changed this message.
+    const c=C(),i=Number(id);
+    if(id==null||!Number.isInteger(i)||i<0)return false;
+    const m=c.chat[i];
+    if(!m||m.is_user||m.is_system)return false;
+    const previous=processedOutputs.get(m)?.get(m.swipe_id??0);
+    if(rendered&&!previous?.pendingRender&&!['normal','swipe','continue','append','appendFinal','regenerate','append_final','replace'].includes(type)&&!running)return false;
+    try{
+        const changed=normalizeIncoming(m,profile());
+        if(rendered){
+            const record=processedOutputs.get(m)?.get(m.swipe_id??0);
+            if(record?.pendingRender&&record.output===m.mes){
+                record.pendingRender=false;
+                c.updateMessageBlock?.(i,m);
+            }
+        }
+        if(changed)refresh();
+        return changed;
+    }catch(e){console.warn('[Visualizer] output replacement',e);notify(String(e.message??e),true);return false}
+}
 async function persistOutputReplacements(p,indices){
     if(normalizing||!enabled()||!outputRules(p).length)return 0;
     const c=C(),chat=scope(),changes=[];
@@ -98,6 +146,7 @@ async function persistOutputReplacements(p,indices){
             }
             throw e;
         }
+        for(const x of changes)rememberOutput(x.m,p,x.original,x.next);
         if(scope()===chat){
             for(const x of changes)if(C().chat[x.i]===x.m&&x.m.mes===x.next)c.updateMessageBlock?.(x.i,x.m);
             refresh();
@@ -809,7 +858,7 @@ function outputReplacementControls(parent,p){
                 const input=node('input');input.type='text';input.maxLength=max;input.value=rule[key];input.placeholder=key==='find'?'Например, $$':'Пусто = удалить';
                 input.onchange=()=>{if(key==='replace'&&/[\r\n⟦⟧]/.test(input.value)){input.value=rule[key];notify('Служебные скобки и переносы строк в замене недопустимы.',true);return}rule[key]=input.value;changed()};
                 wrap.append(input);
-                if(key==='replace')wrap.append(button('Обычный пробел',()=>{input.value=' ';rule.replace=' ';changed()}));
+                if(key==='replace'){const hint=node('small','','');const updateHint=()=>{hint.textContent=rule.replace===''?'Пустая замена: удалить':/^ +$/.test(rule.replace)?'Обычные пробелы: '+rule.replace.length:''};const originalChange=input.onchange;input.onchange=()=>{originalChange();updateHint()};wrap.append(button('Обычный пробел',()=>{input.value=' ';rule.replace=' ';changed();updateHint()}),hint);updateHint()}
                 fields.append(wrap);
             }
             card.append(head,fields);controls.append(card);
@@ -836,9 +885,9 @@ limitRow.append(limit,node('small','','Старые карточки созда�
 performance.append(limitRow);
 const replacements=section('Замены в итоговых данных');replacements.open=false;outputReplacementControls(replacements,p);
 const d=section('Поля и промпты');for(const f of p.fields){const card=node('div','vz-field');add(card,'Активно','on',f,'check','Отключает поле без удаления.');add(card,'Название','name',f,'text','Название вкладки. Например: Предметы.');add(card,'Метка блока','tag',f,'text','Например: ПРЕДМЕТЫ. Без скобок.');add(card,'Метка записи','item',f,'text','Например: ПРЕДМЕТ. Пусто — единая строка.');const mode=node('select');for(const [v,t] of [['fresh','↻ Новый снимок'],['persist','↔ Полное состояние'],['event','+ Только изменения']]){const o=node('option','',t);o.value=v;o.selected=f.mode===v;mode.append(o)}mode.onchange=()=>{f.mode=mode.value;save();refresh()};card.append(mode,button('?',()=>alert('Новый снимок — актуальные позы. Полное состояние — сохраняй одежду до изменения. Только изменения — регистрация NPC.')));add(card,'Промпт','prompt',f,'textarea','Опиши только видимые свойства, например: Track visible held objects.');if(!['scene','wear','npc'].includes(f.id))card.append(button('Удалить',()=>{if(confirm('Удалить поле?')){p.fields=p.fields.filter(x=>x!==f);save();dialog.close();settings();refresh()}}));d.append(card)}d.append(button('+ Добавить поле',()=>{p.fields.push({id:crypto.randomUUID(),name:'Новое поле',tag:'ПОЛЕ_'+p.fields.length,item:'ЗАПИСЬ',mode:'fresh',on:true,prompt:'Track only established visible details.'});save();dialog.close();settings();refresh()}));dialog.append(button('Готово',()=>dialog.close()));dialog.onclose=()=>dialog.remove();document.body.append(dialog);openDialog(dialog)}
-async function separate(){const c=C(),p=profile();if(busy||!enabled()||(p.provider==='active'&&p.together)||!p.write)return;const i=c.chat.length-1,m=c.chat[i];if(!m||m.is_user||m.is_system||Object.keys(parse(m.mes,p)).length)return;const s=scope(),original=m.mes,swipe=m.swipe_id;busy=true;const request=new AbortController();controller=request;try{const prompt=instruction(p,recentSnapshots(i-1,p))+'\nReturn ONLY metadata for this completed scene. The two most recent roleplay posts, oldest to newest:\n'+JSON.stringify(recentPosts(i,p));let result;if(p.provider==='connection'){result=await requestViaProfile(p,prompt,request.signal)}else if(p.provider==='direct'){const response=await fetch(p.endpoint,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(sessionStorage.getItem('vz-key')??'')},body:JSON.stringify({model:p.model,messages:[{role:'user',content:prompt}]}),signal:request.signal});if(!response.ok)throw Error('HTTP '+response.status);result=(await response.json()).choices[0].message.content}else{if(!c.generateQuietPrompt)throw Error('Active connection unavailable');result=await c.generateQuietPrompt({quietPrompt:prompt})}if(request.signal.aborted||!enabled()||scope()!==s||profile()!==p||C().chat[i]!==m||m.mes!==original||m.swipe_id!==swipe)return;const parsed=parse(normalizeMetadataText(result,p),p),blocks=[];for(const f of p.fields.filter(x=>x.on)){const v=parsed[f.id];if(v===undefined)continue;blocks.push(f.item?'⟦'+f.tag+'⟧\n'+Object.entries(v).map(([n,t])=>'⟦'+f.item+':'+n+'⟧ '+t).join('\n')+'\n⟦/'+f.tag+'⟧':'⟦'+f.tag+'⟧ '+v)}if(!blocks.length)throw Error('No valid metadata');m.mes=original.trimEnd()+'\n\n'+blocks.join('\n');if(m.swipes&&m.swipe_id!=null)m.swipes[m.swipe_id]=m.mes;await c.saveChat?.();c.updateMessageBlock?.(i,m);refresh()}catch(e){if(!request.signal.aborted&&e.name!=='AbortError'){console.warn('[Visualizer]',e);notify(String(e.message??e),true)}}finally{busy=false;controller=null}}
+async function separate(){const c=C(),p=profile();if(busy||!enabled()||(p.provider==='active'&&p.together)||!p.write)return;const i=c.chat.length-1,m=c.chat[i];if(!m||m.is_user||m.is_system||Object.keys(parse(m.mes,p)).length)return;const s=scope(),original=m.mes,swipe=m.swipe_id;busy=true;const request=new AbortController();controller=request;try{const prompt=instruction(p,recentSnapshots(i-1,p))+'\nReturn ONLY metadata for this completed scene. The two most recent roleplay posts, oldest to newest:\n'+JSON.stringify(recentPosts(i,p));let result;if(p.provider==='connection'){result=await requestViaProfile(p,prompt,request.signal)}else if(p.provider==='direct'){const response=await fetch(p.endpoint,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(sessionStorage.getItem('vz-key')??'')},body:JSON.stringify({model:p.model,messages:[{role:'user',content:prompt}]}),signal:request.signal});if(!response.ok)throw Error('HTTP '+response.status);result=(await response.json()).choices[0].message.content}else{if(!c.generateQuietPrompt)throw Error('Active connection unavailable');result=await c.generateQuietPrompt({quietPrompt:prompt})}if(request.signal.aborted||!enabled()||scope()!==s||profile()!==p||C().chat[i]!==m||m.mes!==original||m.swipe_id!==swipe)return;const parsed=parse(normalizeMetadataText(result,p),p),blocks=[];for(const f of p.fields.filter(x=>x.on)){const v=parsed[f.id];if(v===undefined)continue;blocks.push(f.item?'⟦'+f.tag+'⟧\n'+Object.entries(v).map(([n,t])=>'⟦'+f.item+':'+n+'⟧ '+t).join('\n')+'\n⟦/'+f.tag+'⟧':'⟦'+f.tag+'⟧ '+v)}if(!blocks.length)throw Error('No valid metadata');m.mes=original.trimEnd()+'\n\n'+blocks.join('\n');rememberOutput(m,p,m.mes,m.mes);if(m.swipes&&m.swipe_id!=null)m.swipes[m.swipe_id]=m.mes;await c.saveChat?.();c.updateMessageBlock?.(i,m);refresh()}catch(e){if(!request.signal.aborted&&e.name!=='AbortError'){console.warn('[Visualizer]',e);notify(String(e.message??e),true)}}finally{busy=false;controller=null}}
 function syncMenu(){const check=document.getElementById('vz-chat-enabled');if(check){check.checked=enabled();check.disabled=typeof C().getCurrentChatId==='function'&&!C().getCurrentChatId();}}
-function init(){const c=C();store();const menu=document.querySelector('#extensions_settings2')??document.querySelector('#extensions_settings');if(menu&&!document.getElementById('vz-menu')){const panel=node('div','vz-menu inline-drawer');panel.id='vz-menu';const head=node('div','inline-drawer-toggle inline-drawer-header');head.tabIndex=0;head.setAttribute('role','button');head.setAttribute('aria-expanded','false');head.append(node('b','','◉ Визуализатор'),node('div','inline-drawer-icon fa-solid fa-circle-chevron-down down'));const content=node('div','vz-menu-content');content.hidden=true;const toggle=()=>{content.hidden=!content.hidden;head.setAttribute('aria-expanded',String(!content.hidden));const icon=head.lastElementChild;icon.classList.toggle('fa-circle-chevron-down',content.hidden);icon.classList.toggle('fa-circle-chevron-up',!content.hidden)};head.addEventListener('click',e=>{e.stopPropagation();toggle()});head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle()}});const label=node('label','vz-menu-check');const check=node('input');check.type='checkbox';check.id='vz-chat-enabled';check.onchange=()=>{meta().enabled=check.checked;if(!check.checked)controller?.abort();save();refresh()};label.append(check,node('span','','Включить в этом чате'));const b=button('⚙ Настройки',settings);b.className='menu_button vz-menu-settings';b.id='vz-settings-button';content.append(label,b);panel.append(head,content);menu.append(panel);syncMenu()}const bus=c.eventSource,types=c.eventTypes??c.event_types;for(const name of ['CHAT_CHANGED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','MESSAGE_DELETED','CHARACTER_MESSAGE_RENDERED','MORE_MESSAGES_LOADED','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED']){if(!types?.[name])continue;bus.on(types[name],(type,options,dryRun)=>{if(name==='CHAT_CHANGED'){resetLazyViewport();controller?.abort();selected.clear();document.querySelector('.vz-modal')?.close();running=false}if(name==='MESSAGE_EDITED'){
+function init(){const c=C();store();const menu=document.querySelector('#extensions_settings2')??document.querySelector('#extensions_settings');if(menu&&!document.getElementById('vz-menu')){const panel=node('div','vz-menu inline-drawer');panel.id='vz-menu';const head=node('div','inline-drawer-toggle inline-drawer-header');head.tabIndex=0;head.setAttribute('role','button');head.setAttribute('aria-expanded','false');head.append(node('b','','◉ Визуализатор'),node('div','inline-drawer-icon fa-solid fa-circle-chevron-down down'));const content=node('div','vz-menu-content');content.hidden=true;const toggle=()=>{content.hidden=!content.hidden;head.setAttribute('aria-expanded',String(!content.hidden));const icon=head.lastElementChild;icon.classList.toggle('fa-circle-chevron-down',content.hidden);icon.classList.toggle('fa-circle-chevron-up',!content.hidden)};head.addEventListener('click',e=>{e.stopPropagation();toggle()});head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle()}});const label=node('label','vz-menu-check');const check=node('input');check.type='checkbox';check.id='vz-chat-enabled';check.onchange=()=>{meta().enabled=check.checked;if(!check.checked)controller?.abort();save();refresh()};label.append(check,node('span','','Включить в этом чате'));const b=button('⚙ Настройки',settings);b.className='menu_button vz-menu-settings';b.id='vz-settings-button';content.append(label,b);panel.append(head,content);menu.append(panel);syncMenu()}const bus=c.eventSource,types=c.eventTypes??c.event_types;for(const name of ['CHAT_CHANGED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','MESSAGE_DELETED','MESSAGE_RECEIVED','CHARACTER_MESSAGE_RENDERED','MORE_MESSAGES_LOADED','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED']){if(!types?.[name])continue;bus.on(types[name],(type,options,dryRun)=>{if(name==='CHAT_CHANGED'){resetLazyViewport();controller?.abort();selected.clear();document.querySelector('.vz-modal')?.close();running=false}if(name==='MESSAGE_RECEIVED'){normalizeReceived(type,options);refresh();return}if(name==='CHARACTER_MESSAGE_RENDERED'){normalizeReceived(type,options,true);refresh();return}if(name==='MESSAGE_EDITED'){
     const id=Number(type),m=C().chat[id];
     if(m)cached.delete(m);
     if(busy)controller?.abort();
@@ -846,6 +895,6 @@ function init(){const c=C();store();const menu=document.querySelector('#extensio
     return;
 }if(name==='MESSAGE_UPDATED'||name==='MESSAGE_SWIPED'||name==='MESSAGE_DELETED'||name==='CHARACTER_MESSAGE_RENDERED'||name==='MORE_MESSAGES_LOADED'||name==='CHAT_CHANGED'){
     refresh();return;
-}if(name==='GENERATION_STARTED'){if(busy||dryRun||type==='quiet'||type==='impersonate')return;running=true;inject();return}const finished=name==='GENERATION_ENDED'||name==='GENERATION_STOPPED';const wasRunning=running;if(finished)running=false;if(!running||!roleplayGenerating())refresh();if(name==='GENERATION_ENDED'&&wasRunning&&!busy){const p=profile();if(p.provider==='active'&&p.together&&p.write){void persistOutputReplacements(p,[C().chat.length-1]).catch(e=>{console.warn('[Visualizer]',e);notify(String(e.message??e),true)})}else void separate()}})}refresh()}
+}if(name==='GENERATION_STARTED'){if(busy||dryRun||type==='quiet'||type==='impersonate')return;running=true;inject();return}const finished=name==='GENERATION_ENDED'||name==='GENERATION_STOPPED';const wasRunning=running;if(finished)running=false;if(!running||!roleplayGenerating())refresh();if(name==='GENERATION_ENDED'&&wasRunning&&!busy){const p=profile();if(p.provider==='active'&&p.together&&p.write){if(!types?.MESSAGE_RECEIVED&&!types?.CHARACTER_MESSAGE_RENDERED){const i=C().chat.length-1;if(normalizeReceived(i,'normal',true))void Promise.resolve(C().saveChat?.()).catch(e=>notify(String(e.message??e),true))}}else void separate()}})}refresh()}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
 })();
