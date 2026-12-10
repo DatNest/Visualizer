@@ -70,7 +70,12 @@
 .vz-modal {
     position:fixed;inset:0;margin:auto;z-index:2147483000;pointer-events:auto;
     width:min(680px,94vw);max-height:88vh;overflow:auto;padding:16px;
-    background:var(--SmartThemeChatTintColor,var(--SmartThemeBlurTintColor));
+    /* Composite the theme tint over a solid base; RGBA theme colors alone make dialogs see-through. */
+    --vz-modal-base:#202124;
+    --vz-modal-tint:var(--SmartThemeChatTintColor,var(--SmartThemeBlurTintColor,transparent));
+    background:linear-gradient(var(--vz-modal-tint),var(--vz-modal-tint)),var(--vz-modal-base) !important;
+    opacity:1;
+    color:var(--vz-fg);
 }
 .vz-modal::backdrop {background:rgba(0,0,0,.55)}
 .vz-modal.vz-dialog-fallback {display:block;box-shadow:0 0 0 100vmax rgba(0,0,0,.55)}
@@ -100,4 +105,39 @@
     .vz-card-head {padding-inline:9px}
     .vz-detail,.vz-modal,.vz-settings-section,.vz-field {padding:9px}
     .vz-tabs .vz-choice {padding:6px 9px}
+}
+
+/* Custom templates own their surface. No extra iframe canvas, square border or shadow. */
+.vz-root.vz-custom {background:transparent}
+.vz-content.vz-custom-content {padding:0 8px 8px;background:transparent;min-width:0}
+.vz-root iframe.vz-custom-frame {
+    display:block;width:100%;max-width:100%;min-width:0;
+    border:0!important;outline:0;box-shadow:none!important;
+    background:transparent!important;border-radius:12px;
+    overflow:hidden;color-scheme:normal;
+}
+.vz-custom-edits {padding:8px 2px 0}
+/* Form controls must not fall back to the browser or global ST's white backgrounds. */
+.vz-modal input:not([type=checkbox]):not([type=file]),
+.vz-modal select,.vz-modal textarea {
+    color:var(--vz-fg)!important;
+    background:linear-gradient(var(--vz-soft),var(--vz-soft)),
+        linear-gradient(var(--vz-modal-tint),var(--vz-modal-tint)),var(--vz-modal-base)!important;
+    border-color:var(--vz-line);
+}
+.vz-modal select {appearance:auto}
+.vz-modal select option {background:var(--vz-modal-base);color:var(--vz-fg)}
+.vz-modal input::placeholder,.vz-modal textarea::placeholder {color:inherit;opacity:.55}
+.vz-modal button:disabled {opacity:.45;cursor:default}
+.vz-replace-toggle {display:flex;align-items:center;gap:8px;min-width:0}
+.vz-replace-toggle input {flex:none;margin:0}
+.vz-replace-list {margin:8px 0}
+.vz-replace-row {display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.vz-replace-row .vz-replace-toggle {flex:1}
+.vz-replace-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.vz-replace-fields .vz-setting {align-content:start;margin-bottom:0}
+.vz-replace-fields .vz-setting button {justify-self:start;margin:0;font-size:.8em}
+@media(max-width:480px) {
+    .vz-content.vz-custom-content {padding:0 5px 5px}
+    .vz-replace-fields {grid-template-columns:minmax(0,1fr);gap:0}
 }

@@ -1,7 +1,7 @@
 (() => {
 'use strict';
 const ID='visualizer', C=()=>SillyTavern.getContext();
-const defaults=()=>({title:'Визуализатор', enabled:true, together:true, write:true, hide:true, html:'', endpoint:'', model:'', provider:'active', fields:[
+const defaults=()=>({title:'Визуализатор', enabled:true, together:true, write:true, hide:true, html:'', endpoint:'', model:'', provider:'active', outputReplace:false, replacements:[], fields:[
 {id:'scene',name:'Мгновение из истории',tag:'СЦЕНА',item:'',mode:'fresh',on:true,prompt:'Describe only the final visible moment in 1–2 Russian sentences. Include current location, lighting, each present character’s latest pose, physical position, visible expression and interaction. Never summarize earlier actions or infer thoughts.'},
 {id:'wear',name:'Гардероб',tag:'ГАРДЕРОБ',item:'ОДЕЖДА',mode:'persist',on:true,prompt:'One full English outfit per physically present character, including persona. Preserve established clothes, footwear, accessories and visible damage or dirt until an actual change. Leave unknown outfits empty. Never invent clothing. Use established Russian nominative names.'},
 {id:'npc',name:'НПС',tag:'ВНЕШНОСТЬ',item:'ВНЕШНОСТЬ',mode:'event',on:true,prompt:'Register only eligible secondary NPCs with new or corrected permanent visual facts. Exclude primary characters and anyone with an independent appearance profile. Never duplicate aliases or unchanged records. English visual tags, Russian nominative name. For canon use 1boy/1girl Name (Fandom), tags; original use 1boy/1girl original character, tags. Exclude clothes and temporary state. Omit block if no update.'}]});
@@ -14,7 +14,7 @@ const save=()=>{C().saveSettingsDebounced?.(); C().saveMetadata?.()};
 const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const rx=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 const scope=()=>String(C().groupId??C().characterId)+'|'+String(C().getCurrentChatId?.()??'');
-let running=false, busy=false, controller=null, scheduled=false;
+let running=false, busy=false, controller=null, scheduled=false, normalizing=false;
 const selected=new Map();
 const expandedChats=new Set();
 const cached=new WeakMap();
@@ -28,6 +28,79 @@ function fieldRanges(text,f){
         ? '^[ \\t]*⟦'+tag+'⟧[ \\t]*\\r?\\n([\\s\\S]*?)^[ \\t]*⟦/'+tag+'⟧[ \\t]*(?=\\r?$)'
         : '^[ \\t]*⟦'+tag+'⟧[ \\t]*([^\\r\\n]*)(?=\\r?$)';
     return [...text.matchAll(new RegExp(source,'gm'))];
+}
+// Process metadata payloads only; never rewrite story text, delimiters or templates.
+function replacementRules(raw){
+    if(!Array.isArray(raw))return [];
+    return raw.filter(r=>r&&typeof r.find==='string'&&typeof r.replace==='string'&&r.find.length<=256&&r.replace.length<=1024&&!/[\r\n⟦⟧]/.test(r.replace)).slice(0,50).map(r=>({on:r.on!==false,find:r.find,replace:r.replace}));
+}
+function outputRules(p){return p.outputReplace?replacementRules(p.replacements).filter(r=>r.on&&r.find.length):[]}
+function replaceOutput(value,rules){
+    for(const rule of rules){
+        const next=value.split(rule.find).join(rule.replace);
+        if(next.length>100000&&next.length>value.length)throw Error('Замена слишком сильно увеличивает текст');
+        value=next;
+    }
+    return value;
+}
+function normalizeMetadataText(text,p){
+    const rules=outputRules(p);
+    if(!rules.length||typeof text!=='string'||!text.includes('⟦'))return text;
+    const ranges=p.fields.filter(f=>f.on).flatMap(f=>fieldRanges(text,f).map(m=>({f,m}))).sort((a,b)=>b.m.index-a.m.index);
+    let boundary=text.length;
+    for(const {f,m} of ranges){
+        const end=m.index+m[0].length;
+        if(end>boundary)continue;
+        const offset=f.item?m[0].indexOf('\n')+1:m[0].length-m[1].length;
+        const original=m[1];
+        let value;
+        if(f.item){
+            const row=new RegExp('^([ \\t]*⟦'+rx(f.item)+':)([^⟧\\r\\n]+)(⟧[ \\t]*)([^\\r\\n]*)$');
+            value=original.split(/(\r?\n)/).map(line=>{
+                if(/^\r?\n$/.test(line))return line;
+                const match=row.exec(line);
+                if(match)return match[1]+(replaceOutput(match[2],rules).trim()||match[2])+match[3]+replaceOutput(match[4],rules);
+                return line.trimStart().startsWith('⟦')?line:replaceOutput(line,rules);
+            }).join('');
+        }else value=replaceOutput(original,rules);
+        const start=m.index+offset;
+        text=text.slice(0,start)+value+text.slice(start+original.length);
+        boundary=m.index;
+    }
+    return text;
+}
+async function persistOutputReplacements(p,indices){
+    if(normalizing||!enabled()||!outputRules(p).length)return 0;
+    const c=C(),chat=scope(),changes=[];
+    for(const i of indices){
+        const m=c.chat[i];
+        if(!m||m.is_user||m.is_system||typeof m.mes!=='string')continue;
+        const original=m.mes,next=normalizeMetadataText(original,p);
+        if(next!==original)changes.push({i,m,original,next,swipe:m.swipe_id,oldSwipe:m.swipes?.[m.swipe_id]});
+    }
+    if(!changes.length)return 0;
+    if(!c.saveChat)throw Error('SillyTavern saveChat недоступен');
+    normalizing=true;
+    try{
+        for(const x of changes){
+            x.m.mes=x.next;
+            if(x.m.swipes&&x.swipe!=null)x.m.swipes[x.swipe]=x.next;
+            cached.delete(x.m);
+        }
+        try{await c.saveChat()}catch(e){
+            for(const x of changes){
+                if(x.m.mes===x.next&&x.m.swipe_id===x.swipe)x.m.mes=x.original;
+                if(x.m.swipes&&x.swipe!=null&&x.m.swipes[x.swipe]===x.next)x.m.swipes[x.swipe]=x.oldSwipe;
+                cached.delete(x.m);
+            }
+            throw e;
+        }
+        if(scope()===chat){
+            for(const x of changes)if(C().chat[x.i]===x.m&&x.m.mes===x.next)c.updateMessageBlock?.(x.i,x.m);
+            refresh();
+        }
+        return changes.length;
+    }finally{normalizing=false}
 }
 function parse(text,p){
     const out=Object.create(null);
@@ -137,7 +210,8 @@ function customHtml(html,title,state,i,p){
     const frame=document.createElement('iframe');
     frame.setAttribute('sandbox','allow-same-origin');
     frame.title=title;
-    frame.style.cssText='display:block;width:100%;height:1px;border:0;overflow:hidden';
+    frame.className='vz-custom-frame';
+    frame.style.height='1px';
     frame.setAttribute('scrolling','no');
     const template=document.createElement('template');
     template.innerHTML=html.replace(/\{\{title\}\}/g,()=>esc(title)).replace(/\{\{(\w+)\}\}/g,(_,k)=>esc(typeof state[k]==='string'?state[k]:JSON.stringify(state[k]??'')));
@@ -184,10 +258,12 @@ function customHtml(html,title,state,i,p){
     const callbacks=bindings.map(([el,fn],index)=>{el.dataset.vzAction=String(index);return fn});
     const wrapper=document.createElement('div');wrapper.append(template.content);
     const csp="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
-    frame.srcdoc='<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+csp+'"></head><body style="margin:0">'+wrapper.innerHTML+'</body></html>';
+    frame.srcdoc='<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+csp+'"><style>html,body{background:transparent}body{margin:0}</style></head><body>'+wrapper.innerHTML+'</body></html>';
     frame.addEventListener('load',()=>{
         const doc=frame.contentDocument;if(!doc||!frame.isConnected)return;
-        const resize=()=>{if(frame.isConnected)frame.style.height=Math.max(1,Math.ceil(doc.body.getBoundingClientRect().height + 2))+'px'};
+        // Match the embedded document’s color scheme to avoid an opaque iframe canvas.
+        frame.style.colorScheme=getComputedStyle(doc.documentElement).colorScheme||'normal';
+        const resize=()=>{if(frame.isConnected){const height=Math.max(1,Math.ceil(doc.body.getBoundingClientRect().height));if(frame.style.height!==height+'px')frame.style.height=height+'px'}};
         doc.addEventListener('click',e=>{const target=e.target.closest('[data-vz-action]');if(target){e.preventDefault();callbacks[Number(target.dataset.vzAction)]?.();resize()}});
         // Rebind tab activation to the live document instead of the detached template.
         for(const slot of doc.querySelectorAll('[data-vz-field]')){
@@ -241,6 +317,7 @@ function buildCard(root,i,p,state){
     const chatKey=scope();
     const collapsed=!expandedChats.has(chatKey);
     root.classList.toggle('vz-collapsed',collapsed);
+    root.classList.toggle('vz-custom',!!p.html);
     const head=node('header','vz-card-head');
     const toggle=button('',()=>{
         if(expandedChats.has(chatKey))expandedChats.delete(chatKey);
@@ -259,9 +336,10 @@ function buildCard(root,i,p,state){
     state??=snapshot(i,p);
     const content=node('div','vz-content');
     if(p.html){
+        content.classList.add('vz-custom-content');
         content.append(customHtml(p.html,p.title,state,i,p));
         if(!p.html.includes('data-vz-field')){
-            const edits=node('div','vz-chips');
+            const edits=node('div','vz-chips vz-custom-edits');
             for(const f of p.fields.filter(x=>x.on)){
                 const names=f.item?Object.keys(state[f.id]??{}):[];
                 if(names.length){for(const name of names)edits.append(button('✎ '+f.name+' · '+name,()=>editField(i,f,state,name)))}
@@ -471,7 +549,12 @@ function refresh(){
         render();syncMenu();
     });
 }
-function openDialog(d){d.addEventListener('click',e=>e.stopPropagation());try{d.showModal()}catch(e){d.setAttribute('open','');d.classList.add('vz-dialog-fallback')}d.focus()}
+function openDialog(d){
+    const rgb=getComputedStyle(d).color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+    const lightText=rgb?(.2126*Number(rgb[1])+.7152*Number(rgb[2])+.0722*Number(rgb[3])>140):true;
+    d.style.setProperty('--vz-modal-base',lightText?'#202124':'#faf8fa');
+    d.style.colorScheme=lightText?'dark':'light';
+    d.addEventListener('click',e=>e.stopPropagation());try{d.showModal()}catch(e){d.setAttribute('open','');d.classList.add('vz-dialog-fallback')}d.focus()}
 function pencil(fn){return iconButton('pencil','Редактировать поле',fn)}
 function fieldHeading(label,fn){const h=node('div','vz-field-heading');h.append(node('span','',label),pencil(fn));return h}
 function roleplayGenerating(){const stop=document.getElementById('mes_stop');return !!stop&&getComputedStyle(stop).display!=='none'&&stop.getClientRects().length>0}
@@ -490,6 +573,8 @@ function validateProfile(raw){
     for(const key of ['together','write','hide']){
         if(typeof raw[key]==='boolean')result[key]=raw[key];
     }
+    result.outputReplace=raw.outputReplace===true;
+    result.replacements=replacementRules(raw.replacements);
     if(!['active','direct','connection'].includes(result.provider))result.provider='active';
     if(result.provider!=='active')result.together=false;
     const ids=new Set(),tags=new Set();
@@ -577,14 +662,61 @@ async function requestViaProfile(p,prompt,signal){
     if(typeof result!=='string')throw Error('Профиль подключения не вернул текст');
     return result;
 }
+function outputReplacementControls(parent,p){
+    p.replacements=replacementRules(p.replacements);
+    const description=node('p','vz-editor-note','Меняет сами служебные данные после генерации. Ролевой текст и HTML-шаблон не меняются. Правила буквальные, выполняются сверху вниз для всех совпадений. Пустая замена удаляет символы; пробел сохраняется.');
+    const master=node('label','vz-replace-toggle'),enabledInput=node('input');enabledInput.type='checkbox';enabledInput.checked=!!p.outputReplace;
+    master.append(enabledInput,node('span','','Включить замены'));
+    const controls=node('div','vz-replace-list');
+    const changed=()=>{save();refresh()};
+    enabledInput.onchange=()=>{p.outputReplace=enabledInput.checked;changed();draw()};
+    const apply=button('Применить к текущему чату',async()=>{
+        if(busy||normalizing||running||roleplayGenerating()){notify('Дождитесь окончания генерации.',true);return}
+        if(!outputRules(p).length){notify('Нет активных правил.',true);return}
+        if(!confirm('Перезаписать служебные метки активных вариантов сообщений текущего чата? Ролевой текст останется прежним. Повторное применение может изменить данные ещё раз.'))return;
+        apply.disabled=true;
+        try{const count=await persistOutputReplacements(p,C().chat.map((_,i)=>i));notify('Изменено сообщений: '+count)}
+        catch(e){notify(String(e.message??e),true)}
+        finally{apply.disabled=false}
+    });
+    function draw(){
+        controls.replaceChildren();
+        p.replacements.forEach((rule,index)=>{
+            const card=node('div','vz-field vz-replace-rule'),head=node('div','vz-replace-row');
+            const toggle=node('label','vz-replace-toggle'),check=node('input');
+            check.type='checkbox';check.checked=rule.on;check.onchange=()=>{rule.on=check.checked;changed()};
+            toggle.append(check,node('span','','Правило '+(index+1)));
+            const move=delta=>{const target=index+delta;if(target<0||target>=p.replacements.length)return;[p.replacements[index],p.replacements[target]]=[p.replacements[target],p.replacements[index]];changed();draw()};
+            const up=button('↑',()=>move(-1)),down=button('↓',()=>move(1)),remove=button('×',()=>{p.replacements.splice(index,1);changed();draw()});
+            up.title='Выше';down.title='Ниже';remove.title='Удалить правило';up.disabled=index===0;down.disabled=index===p.replacements.length-1;
+            head.append(toggle,up,down,remove);
+            const fields=node('div','vz-replace-fields');
+            for(const [key,label,max] of [['find','Найти',256],['replace','Заменить на',1024]]){
+                const wrap=node('label','vz-setting');wrap.append(node('span','',label));
+                const input=node('input');input.type='text';input.maxLength=max;input.value=rule[key];input.placeholder=key==='find'?'Например, $$':'Пусто = удалить';
+                input.onchange=()=>{if(key==='replace'&&/[\r\n⟦⟧]/.test(input.value)){input.value=rule[key];notify('Служебные скобки и переносы строк в замене недопустимы.',true);return}rule[key]=input.value;changed()};
+                wrap.append(input);
+                if(key==='replace')wrap.append(button('Обычный пробел',()=>{input.value=' ';rule.replace=' ';changed()}));
+                fields.append(wrap);
+            }
+            card.append(head,fields);controls.append(card);
+        });
+        const add=button('+ Добавить правило',()=>{p.replacements.push({on:true,find:'',replace:''});changed();draw()});
+        add.disabled=p.replacements.length>=50;
+        controls.append(add);
+        apply.disabled=!p.outputReplace;
+    }
+    draw();parent.append(description,master,controls,apply);
+}
 function settings(){const ctx=C();const chatId=ctx.getCurrentChatId?.();if(!chatId||!Array.isArray(ctx.chat)){const msg='Откройте чат, чтобы активировать настройки';if(window.toastr?.info)window.toastr.info(msg);else alert(msg);return}document.querySelector('.vz-modal')?.remove();const dialog=node('dialog','vz-modal'),p=profile();const h=node('div','vz-head');h.append(node('strong','','Настройки'),button('×',()=>dialog.close()));dialog.append(h);
 const add=(parent,label,key,obj,kind,help)=>{const wrap=node('label','vz-setting'),row=node('span','vz-setting-label',label),q=button('?',()=>alert(help));row.append(q);wrap.append(row);const input=document.createElement(kind==='textarea'?'textarea':'input');if(kind==='check'){input.type='checkbox';input.checked=!!obj[key]}else{if(kind!=='textarea')input.type=kind==='password'?'password':'text';input.value=obj[key]??''}input.onchange=()=>{obj[key]=kind==='check'?input.checked:input.value;save();refresh()};wrap.append(input);parent.append(wrap);return input};
 const section=(title)=>{const d=node('details','vz-settings-section');d.open=true;d.append(node('summary','',title));dialog.append(d);return d};
 const a=section('Профиль и оформление');const ps=node('select');for(const n of Object.keys(store().profiles)){const o=node('option','',n);o.value=n;o.selected=n===meta().profile;ps.append(o)}ps.onchange=()=>{meta().profile=ps.value;save();dialog.close();settings();refresh()};a.append(ps,button('+ Профиль',()=>{const n=prompt('Название профиля');if(n&&!Object.hasOwn(store().profiles,n)){store().profiles[n]=clone(p);meta().profile=n;save();dialog.close();settings();refresh()}}));
 a.append(profileActions(dialog,p));add(a,'Название','title',p,'text','Например: Хроники четырёх стихий.');add(a,'Собственный HTML','html',p,'textarea','Пустое поле наследует тему. Пример: <h3>{{title}}</h3><p>{{scene}}</p>. HTML изолирован, скрипты запрещены. Для интерактивного поля: <div data-vz-field="wear"></div>.');
 const b=section('Подключение и метки');const together=add(b,'Отправлять вместе с постом','together',p,'check','Включено: промпт добавляется к ролевому запросу. Выключено: отдельный запрос после поста. Другой профиль подключения требует отдельного запроса.');together.disabled=p.provider!=='active';add(b,'Выводить метки в пост','write',p,'check','Добавляет метки в исходный текст для SP Imagen.');add(b,'Скрывать метки в чате','hide',p,'check','Скрываются только визуально. Расширения, читающие chat[i].mes, продолжают видеть их.');connectionControls(b,p,dialog);if(p.provider==='direct'){add(b,'Endpoint','endpoint',p,'text','Полный URL, например https://example.com/v1/chat/completions');add(b,'Модель','model',p,'text','ID модели, например gpt-4o-mini');const k=node('input');k.type='password';k.placeholder='API-ключ (только это устройство)';k.value=sessionStorage.getItem('vz-key')??'';k.onchange=()=>sessionStorage.setItem('vz-key',k.value);b.append(k);}
+const replacements=section('Замены в итоговых данных');replacements.open=false;outputReplacementControls(replacements,p);
 const d=section('Поля и промпты');for(const f of p.fields){const card=node('div','vz-field');add(card,'Активно','on',f,'check','Отключает поле без удаления.');add(card,'Название','name',f,'text','Название вкладки. Например: Предметы.');add(card,'Метка блока','tag',f,'text','Например: ПРЕДМЕТЫ. Без скобок.');add(card,'Метка записи','item',f,'text','Например: ПРЕДМЕТ. Пусто — единая строка.');const mode=node('select');for(const [v,t] of [['fresh','↻ Новый снимок'],['persist','↔ Полное состояние'],['event','+ Только изменения']]){const o=node('option','',t);o.value=v;o.selected=f.mode===v;mode.append(o)}mode.onchange=()=>{f.mode=mode.value;save();refresh()};card.append(mode,button('?',()=>alert('Новый снимок — актуальные позы. Полное состояние — сохраняй одежду до изменения. Только изменения — регистрация NPC.')));add(card,'Промпт','prompt',f,'textarea','Опиши только видимые свойства, например: Track visible held objects.');if(!['scene','wear','npc'].includes(f.id))card.append(button('Удалить',()=>{if(confirm('Удалить поле?')){p.fields=p.fields.filter(x=>x!==f);save();dialog.close();settings();refresh()}}));d.append(card)}d.append(button('+ Добавить поле',()=>{p.fields.push({id:crypto.randomUUID(),name:'Новое поле',tag:'ПОЛЕ_'+p.fields.length,item:'ЗАПИСЬ',mode:'fresh',on:true,prompt:'Track only established visible details.'});save();dialog.close();settings();refresh()}));dialog.append(button('Готово',()=>dialog.close()));dialog.onclose=()=>dialog.remove();document.body.append(dialog);openDialog(dialog)}
-async function separate(){const c=C(),p=profile();if(busy||!enabled()||(p.provider==='active'&&p.together)||!p.write)return;const i=c.chat.length-1,m=c.chat[i];if(!m||m.is_user||m.is_system||Object.keys(parse(m.mes,p)).length)return;const s=scope(),original=m.mes,swipe=m.swipe_id;busy=true;const request=new AbortController();controller=request;try{const prompt=instruction(p,recentSnapshots(i-1,p))+'\nReturn ONLY metadata for this completed scene. The two most recent roleplay posts, oldest to newest:\n'+JSON.stringify(recentPosts(i,p));let result;if(p.provider==='connection'){result=await requestViaProfile(p,prompt,request.signal)}else if(p.provider==='direct'){const response=await fetch(p.endpoint,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(sessionStorage.getItem('vz-key')??'')},body:JSON.stringify({model:p.model,messages:[{role:'user',content:prompt}]}),signal:request.signal});if(!response.ok)throw Error('HTTP '+response.status);result=(await response.json()).choices[0].message.content}else{if(!c.generateQuietPrompt)throw Error('Active connection unavailable');result=await c.generateQuietPrompt({quietPrompt:prompt})}if(request.signal.aborted||!enabled()||scope()!==s||profile()!==p||C().chat[i]!==m||m.mes!==original||m.swipe_id!==swipe)return;const parsed=parse(result,p),blocks=[];for(const f of p.fields.filter(x=>x.on)){const v=parsed[f.id];if(v===undefined)continue;blocks.push(f.item?'⟦'+f.tag+'⟧\n'+Object.entries(v).map(([n,t])=>'⟦'+f.item+':'+n+'⟧ '+t).join('\n')+'\n⟦/'+f.tag+'⟧':'⟦'+f.tag+'⟧ '+v)}if(!blocks.length)throw Error('No valid metadata');m.mes=original.trimEnd()+'\n\n'+blocks.join('\n');if(m.swipes&&m.swipe_id!=null)m.swipes[m.swipe_id]=m.mes;await c.saveChat?.();c.updateMessageBlock?.(i,m);refresh()}catch(e){if(!request.signal.aborted&&e.name!=='AbortError'){console.warn('[Visualizer]',e);notify(String(e.message??e),true)}}finally{busy=false;controller=null}}
+async function separate(){const c=C(),p=profile();if(busy||!enabled()||(p.provider==='active'&&p.together)||!p.write)return;const i=c.chat.length-1,m=c.chat[i];if(!m||m.is_user||m.is_system||Object.keys(parse(m.mes,p)).length)return;const s=scope(),original=m.mes,swipe=m.swipe_id;busy=true;const request=new AbortController();controller=request;try{const prompt=instruction(p,recentSnapshots(i-1,p))+'\nReturn ONLY metadata for this completed scene. The two most recent roleplay posts, oldest to newest:\n'+JSON.stringify(recentPosts(i,p));let result;if(p.provider==='connection'){result=await requestViaProfile(p,prompt,request.signal)}else if(p.provider==='direct'){const response=await fetch(p.endpoint,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(sessionStorage.getItem('vz-key')??'')},body:JSON.stringify({model:p.model,messages:[{role:'user',content:prompt}]}),signal:request.signal});if(!response.ok)throw Error('HTTP '+response.status);result=(await response.json()).choices[0].message.content}else{if(!c.generateQuietPrompt)throw Error('Active connection unavailable');result=await c.generateQuietPrompt({quietPrompt:prompt})}if(request.signal.aborted||!enabled()||scope()!==s||profile()!==p||C().chat[i]!==m||m.mes!==original||m.swipe_id!==swipe)return;const parsed=parse(normalizeMetadataText(result,p),p),blocks=[];for(const f of p.fields.filter(x=>x.on)){const v=parsed[f.id];if(v===undefined)continue;blocks.push(f.item?'⟦'+f.tag+'⟧\n'+Object.entries(v).map(([n,t])=>'⟦'+f.item+':'+n+'⟧ '+t).join('\n')+'\n⟦/'+f.tag+'⟧':'⟦'+f.tag+'⟧ '+v)}if(!blocks.length)throw Error('No valid metadata');m.mes=original.trimEnd()+'\n\n'+blocks.join('\n');if(m.swipes&&m.swipe_id!=null)m.swipes[m.swipe_id]=m.mes;await c.saveChat?.();c.updateMessageBlock?.(i,m);refresh()}catch(e){if(!request.signal.aborted&&e.name!=='AbortError'){console.warn('[Visualizer]',e);notify(String(e.message??e),true)}}finally{busy=false;controller=null}}
 function syncMenu(){const check=document.getElementById('vz-chat-enabled');if(check){check.checked=enabled();check.disabled=typeof C().getCurrentChatId==='function'&&!C().getCurrentChatId();}}
 function init(){const c=C();store();const menu=document.querySelector('#extensions_settings2')??document.querySelector('#extensions_settings');if(menu&&!document.getElementById('vz-menu')){const panel=node('div','vz-menu inline-drawer');panel.id='vz-menu';const head=node('div','inline-drawer-toggle inline-drawer-header');head.tabIndex=0;head.setAttribute('role','button');head.setAttribute('aria-expanded','false');head.append(node('b','','◉ Визуализатор'),node('div','inline-drawer-icon fa-solid fa-circle-chevron-down down'));const content=node('div','vz-menu-content');content.hidden=true;const toggle=()=>{content.hidden=!content.hidden;head.setAttribute('aria-expanded',String(!content.hidden));const icon=head.lastElementChild;icon.classList.toggle('fa-circle-chevron-down',content.hidden);icon.classList.toggle('fa-circle-chevron-up',!content.hidden)};head.addEventListener('click',e=>{e.stopPropagation();toggle()});head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle()}});const label=node('label','vz-menu-check');const check=node('input');check.type='checkbox';check.id='vz-chat-enabled';check.onchange=()=>{meta().enabled=check.checked;if(!check.checked)controller?.abort();save();refresh()};label.append(check,node('span','','Включить в этом чате'));const b=button('⚙ Настройки',settings);b.className='menu_button vz-menu-settings';b.id='vz-settings-button';content.append(label,b);panel.append(head,content);menu.append(panel);syncMenu()}const bus=c.eventSource,types=c.eventTypes??c.event_types;for(const name of ['CHAT_CHANGED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','MESSAGE_DELETED','CHARACTER_MESSAGE_RENDERED','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED']){if(!types?.[name])continue;bus.on(types[name],(type,options,dryRun)=>{if(name==='CHAT_CHANGED'){controller?.abort();selected.clear();document.querySelector('.vz-modal')?.close();running=false}if(name==='MESSAGE_EDITED'){
     const id=Number(type),m=C().chat[id];
@@ -594,6 +726,6 @@ function init(){const c=C();store();const menu=document.querySelector('#extensio
     return;
 }if(name==='MESSAGE_UPDATED'||name==='MESSAGE_SWIPED'||name==='MESSAGE_DELETED'||name==='CHARACTER_MESSAGE_RENDERED'||name==='CHAT_CHANGED'){
     refresh();return;
-}if(name==='GENERATION_STARTED'){if(busy||dryRun||type==='quiet'||type==='impersonate')return;running=true;inject();return}const finished=name==='GENERATION_ENDED'||name==='GENERATION_STOPPED';const wasRunning=running;if(finished)running=false;if(!running||!roleplayGenerating())refresh();if(name==='GENERATION_ENDED'&&wasRunning&&!busy)void separate()})}refresh()}
+}if(name==='GENERATION_STARTED'){if(busy||dryRun||type==='quiet'||type==='impersonate')return;running=true;inject();return}const finished=name==='GENERATION_ENDED'||name==='GENERATION_STOPPED';const wasRunning=running;if(finished)running=false;if(!running||!roleplayGenerating())refresh();if(name==='GENERATION_ENDED'&&wasRunning&&!busy){const p=profile();if(p.provider==='active'&&p.together&&p.write){void persistOutputReplacements(p,[C().chat.length-1]).catch(e=>{console.warn('[Visualizer]',e);notify(String(e.message??e),true)})}else void separate()}})}refresh()}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
 })();
