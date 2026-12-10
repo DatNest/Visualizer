@@ -141,3 +141,6 @@
     .vz-content.vz-custom-content {padding:0 5px 5px}
     .vz-replace-fields {grid-template-columns:minmax(0,1fr);gap:0}
 }
+
+/* Preserve scroll position when an off-screen historical card is unloaded. */
+.vz-lazy-placeholder {display:block;box-sizing:border-box;width:100%;margin:12px 0;padding:0;border:0;pointer-events:none;visibility:hidden;overflow-anchor:none}
