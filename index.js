@@ -1,7 +1,7 @@
 (() => {
 'use strict';
 const ID='visualizer', C=()=>SillyTavern.getContext();
-const defaults=()=>({title:'Визуализатор', enabled:true, together:true, write:true, hide:true, html:'', endpoint:'', model:'', provider:'active', outputReplace:false, replacements:[], fields:[
+const defaults=()=>({title:'Визуализатор', enabled:true, together:true, write:true, hide:true, html:'', endpoint:'', model:'', provider:'active', outputReplace:false, replacements:[], recentLimit:10, fields:[
 {id:'scene',name:'Мгновение из истории',tag:'СЦЕНА',item:'',mode:'fresh',on:true,prompt:'Describe only the final visible moment in 1–2 Russian sentences. Include current location, lighting, each present character’s latest pose, physical position, visible expression and interaction. Never summarize earlier actions or infer thoughts.'},
 {id:'wear',name:'Гардероб',tag:'ГАРДЕРОБ',item:'ОДЕЖДА',mode:'persist',on:true,prompt:'One full English outfit per physically present character, including persona. Preserve established clothes, footwear, accessories and visible damage or dirt until an actual change. Leave unknown outfits empty. Never invent clothing. Use established Russian nominative names.'},
 {id:'npc',name:'НПС',tag:'ВНЕШНОСТЬ',item:'ВНЕШНОСТЬ',mode:'event',on:true,prompt:'Register only eligible secondary NPCs with new or corrected permanent visual facts. Exclude primary characters and anyone with an independent appearance profile. Never duplicate aliases or unchanged records. English visual tags, Russian nominative name. For canon use 1boy/1girl Name (Fandom), tags; original use 1boy/1girl original character, tags. Exclude clothes and temporary state. Omit block if no update.'}]});
@@ -19,6 +19,9 @@ const selected=new Map();
 const expandedChats=new Set();
 const cached=new WeakMap();
 const renderedCards=new WeakMap();
+const frameCleanups=new WeakMap(),parkedCards=new WeakMap();
+let lazyViewport=null, lazyScheduled=false;
+const LAZY_MARGIN=300;
 const markerBodies=new WeakMap();
 let renderRevision=0;
 // The raw message is the source of truth. All readers and writers share these boundaries.
@@ -277,7 +280,7 @@ function customHtml(html,title,state,i,p){
         }
         doc.addEventListener('toggle',resize,true);
         const observer=new ResizeObserver(()=>{if(!frame.isConnected){observer.disconnect();return}resize()});
-        observer.observe(doc.body);resize();requestAnimationFrame(resize);
+        observer.observe(doc.body);frameCleanups.set(frame,()=>observer.disconnect());resize();requestAnimationFrame(resize);
     },{once:true});
     return frame;
 }
@@ -312,7 +315,12 @@ function choice(label,active,action){
     b.setAttribute('aria-pressed',String(active));
     return b;
 }
+function disposeCard(root){
+    if(!root)return;
+    for(const frame of root.querySelectorAll('iframe')){frameCleanups.get(frame)?.();frameCleanups.delete(frame)}
+}
 function buildCard(root,i,p,state){
+    disposeCard(root);
     root.replaceChildren();
     const chatKey=scope();
     const collapsed=!expandedChats.has(chatKey);
@@ -508,33 +516,137 @@ function syncMarkers(body,m,hide,tags,signature){
     const markers=hideMarkers(body,tags);
     markerBodies.set(body,{raw,signature,first:body.firstChild,markers});
 }
+// The last N chat messages are eager; older mounted messages are viewport-driven.
+function recentLimit(value){
+    const n=Number(value);
+    return value==null||value===''||!Number.isFinite(n)?10:Math.max(0,Math.min(200,Math.floor(n)));
+}
+function scheduleLazyRender(){
+    if(lazyScheduled)return;
+    lazyScheduled=true;
+    requestAnimationFrame(()=>{lazyScheduled=false;if(!scheduled)render()});
+}
+function resetLazyViewport(){
+    const old=lazyViewport;
+    lazyViewport=null;
+    if(!old)return;
+    old.observer?.disconnect();
+    old.mutations?.disconnect();
+    if(old.fallback){old.root.removeEventListener('scroll',scheduleLazyRender);window.removeEventListener('resize',scheduleLazyRender)}
+    old.targets.clear();
+}
+function viewportFor(root,chatKey){
+    if(lazyViewport?.root===root&&lazyViewport.chatKey===chatKey)return lazyViewport;
+    resetLazyViewport();
+    const view={root,chatKey,targets:new Map(),observer:null,mutations:null,fallback:false};
+    lazyViewport=view;
+    if(typeof IntersectionObserver==='function'){
+        view.observer=new IntersectionObserver(entries=>{
+            if(lazyViewport!==view)return;
+            let changed=false;
+            for(const entry of entries){
+                const target=view.targets.get(entry.target);
+                if(!target)continue;
+                if(target.near!==entry.isIntersecting){target.near=entry.isIntersecting;changed=true}
+            }
+            if(changed)scheduleLazyRender();
+        },{root,rootMargin:LAZY_MARGIN+'px 0px',threshold:0});
+    }else{
+        view.fallback=true;
+        root.addEventListener('scroll',scheduleLazyRender,{passive:true});
+        window.addEventListener('resize',scheduleLazyRender,{passive:true});
+    }
+    // SillyTavern can insert previous pages of messages without a generation event.
+    if(typeof MutationObserver==='function'){
+        view.mutations=new MutationObserver(records=>{
+            if(lazyViewport!==view)return;
+            const isMessage=n=>n.nodeType===1&&(n.matches('.mes[mesid],.mes_text')||!!n.querySelector('.mes[mesid],.mes_text'));
+            if(records.some(r=>[...r.addedNodes,...r.removedNodes].some(isMessage)))scheduleLazyRender();
+            for(const r of records)for(const n of r.removedNodes){
+                if(n.nodeType!==1||n.isConnected||!isMessage(n))continue;
+                for(const card of n.querySelectorAll('.vz-root'))disposeCard(card);
+            }
+        });
+        view.mutations.observe(root,{childList:true,subtree:true});
+    }
+    return view;
+}
+function nearViewport(view,body){
+    let target=view.targets.get(body);
+    if(!target){
+        target={near:false};view.targets.set(body,target);view.observer?.observe(body);
+        const bounds=view.root.getBoundingClientRect(),rect=body.getBoundingClientRect();
+        target.near=rect.bottom>=bounds.top-LAZY_MARGIN&&rect.top<=bounds.bottom+LAZY_MARGIN;
+    }
+    if(view.fallback){
+        const bounds=view.root.getBoundingClientRect(),rect=body.getBoundingClientRect();
+        target.near=rect.bottom>=bounds.top-LAZY_MARGIN&&rect.top<=bounds.bottom+LAZY_MARGIN;
+    }
+    return target.near;
+}
+function stopObserving(view,body){
+    if(!view?.targets.has(body))return;
+    view.observer?.unobserve(body);view.targets.delete(body);
+}
+function removeCard(root){
+    if(root){disposeCard(root);root.remove()}
+}
+function parkCard(root,layoutKey){
+    if(!root)return;
+    const rect=root.getBoundingClientRect();
+    if(rect.height>0){
+        const spacer=node('div','vz-lazy-placeholder');
+        spacer.setAttribute('aria-hidden','true');
+        spacer.style.height=rect.height+'px';
+        parkedCards.set(spacer,layoutKey);
+        disposeCard(root);root.replaceWith(spacer);
+    }else removeCard(root);
+}
 function render(){
     const c=C(),p=profile(),messages=c.chat,chatKey=scope(),active=enabled();
     const collapsed=!expandedChats.has(chatKey);
     const signature=fieldSignature(p),tags=new Set(p.fields.flatMap(f=>[f.tag,f.item]).filter(Boolean));
     const presentation=JSON.stringify([p.title,p.html,p.fields.map(f=>[f.id,f.name,f.mode,f.on])]);
-    const start=Math.max(0,messages.length-10),pending=[];
-    for(const body of document.querySelectorAll('#chat .mes[mesid] .mes_text')){
+    const start=Math.max(0,messages.length-recentLimit(p.recentLimit)),pending=[];
+    const chatRoot=document.getElementById('chat');
+    if(!chatRoot){resetLazyViewport();return}
+    const view=viewportFor(chatRoot,chatKey),seen=new Set();
+    for(const body of chatRoot.querySelectorAll('.mes[mesid] .mes_text')){
         const i=Number(body.closest('.mes[mesid]')?.getAttribute('mesid'));
         const m=messages[i];
-        if(body.querySelector('textarea'))continue;
+        if(body.querySelector('textarea')){stopObserving(view,body);continue}
         syncMarkers(body,m,active&&p.hide,tags,signature);
         const existing=body.querySelector(':scope > .vz-root');
-        if(!active||i<start||!m||m.is_user||m.is_system||!Object.keys(parsedMessage(m,p,signature)).length){
-            existing?.remove();continue;
+        let spacer=body.querySelector(':scope > .vz-lazy-placeholder');
+        const layoutKey=JSON.stringify([chatKey,i,collapsed,signature,presentation]);
+        if(spacer&&parkedCards.get(spacer)!==layoutKey){spacer.remove();spacer=null}
+        if(!active||!m||m.is_user||m.is_system||typeof m.mes!=='string'||!m.mes.includes('⟦')){
+            stopObserving(view,body);removeCard(existing);spacer?.remove();continue;
+        }
+        if(i<start){
+            seen.add(body);
+            if(!nearViewport(view,body)){
+                parkCard(existing,layoutKey);
+                continue;
+            }
+        }else stopObserving(view,body);
+        if(!Object.keys(parsedMessage(m,p,signature)).length){
+            removeCard(existing);spacer?.remove();continue;
         }
         const root=existing??node('section','vz-root');
         const old=renderedCards.get(root);
-        const key=JSON.stringify([chatKey,i,collapsed,signature,presentation,collapsed?0:renderRevision]);
+        const key=JSON.stringify([layoutKey,collapsed?0:renderRevision]);
         if(old?.key===key&&old.raw===m.mes)continue;
-        pending.push({root,body,i,key,raw:m.mes});
+        pending.push({root,body,i,key,raw:m.mes,spacer});
     }
+    for(const body of view.targets.keys())if(!seen.has(body)||!chatRoot.contains(body))stopObserving(view,body);
     const states=collapsed?new Map():snapshotsAt(pending.map(x=>x.i),p,messages);
-    for(const {root,body,i,key,raw} of pending){
+    for(const {root,body,i,key,raw,spacer} of pending){
         root.dataset.vzMessage=String(i);
         buildCard(root,i,p,states.get(i));
         renderedCards.set(root,{key,raw});
-        if(root.parentNode!==body)body.append(root);
+        if(spacer?.parentNode===body)spacer.replaceWith(root);
+        else if(root.parentNode!==body)body.append(root);
     }
 }
 function refresh(){
@@ -573,6 +685,7 @@ function validateProfile(raw){
     for(const key of ['together','write','hide']){
         if(typeof raw[key]==='boolean')result[key]=raw[key];
     }
+    result.recentLimit=recentLimit(raw.recentLimit);
     result.outputReplace=raw.outputReplace===true;
     result.replacements=replacementRules(raw.replacements);
     if(!['active','direct','connection'].includes(result.provider))result.provider='active';
@@ -714,17 +827,24 @@ const section=(title)=>{const d=node('details','vz-settings-section');d.open=tru
 const a=section('Профиль и оформление');const ps=node('select');for(const n of Object.keys(store().profiles)){const o=node('option','',n);o.value=n;o.selected=n===meta().profile;ps.append(o)}ps.onchange=()=>{meta().profile=ps.value;save();dialog.close();settings();refresh()};a.append(ps,button('+ Профиль',()=>{const n=prompt('Название профиля');if(n&&!Object.hasOwn(store().profiles,n)){store().profiles[n]=clone(p);meta().profile=n;save();dialog.close();settings();refresh()}}));
 a.append(profileActions(dialog,p));add(a,'Название','title',p,'text','Например: Хроники четырёх стихий.');add(a,'Собственный HTML','html',p,'textarea','Пустое поле наследует тему. Пример: <h3>{{title}}</h3><p>{{scene}}</p>. HTML изолирован, скрипты запрещены. Для интерактивного поля: <div data-vz-field="wear"></div>.');
 const b=section('Подключение и метки');const together=add(b,'Отправлять вместе с постом','together',p,'check','Включено: промпт добавляется к ролевому запросу. Выключено: отдельный запрос после поста. Другой профиль подключения требует отдельного запроса.');together.disabled=p.provider!=='active';add(b,'Выводить метки в пост','write',p,'check','Добавляет метки в исходный текст для SP Imagen.');add(b,'Скрывать метки в чате','hide',p,'check','Скрываются только визуально. Расширения, читающие chat[i].mes, продолжают видеть их.');connectionControls(b,p,dialog);if(p.provider==='direct'){add(b,'Endpoint','endpoint',p,'text','Полный URL, например https://example.com/v1/chat/completions');add(b,'Модель','model',p,'text','ID модели, например gpt-4o-mini');const k=node('input');k.type='password';k.placeholder='API-ключ (только это устройство)';k.value=sessionStorage.getItem('vz-key')??'';k.onchange=()=>sessionStorage.setItem('vz-key',k.value);b.append(k);}
+const performance=section('Производительность');performance.open=false;
+const limitRow=node('label','vz-setting');
+limitRow.append(node('span','vz-setting-label','Обрабатывать последних сообщений'));
+const limit=node('input');limit.type='number';limit.min='0';limit.max='200';limit.step='1';limit.value=String(recentLimit(p.recentLimit));
+limit.onchange=()=>{p.recentLimit=recentLimit(limit.value);limit.value=String(p.recentLimit);save();refresh()};
+limitRow.append(limit,node('small','','Старые карточки создаются при приближении к экрану и освобождают HTML вне его. 0 — все карточки только при прокрутке. История состояния сохраняется.'));
+performance.append(limitRow);
 const replacements=section('Замены в итоговых данных');replacements.open=false;outputReplacementControls(replacements,p);
 const d=section('Поля и промпты');for(const f of p.fields){const card=node('div','vz-field');add(card,'Активно','on',f,'check','Отключает поле без удаления.');add(card,'Название','name',f,'text','Название вкладки. Например: Предметы.');add(card,'Метка блока','tag',f,'text','Например: ПРЕДМЕТЫ. Без скобок.');add(card,'Метка записи','item',f,'text','Например: ПРЕДМЕТ. Пусто — единая строка.');const mode=node('select');for(const [v,t] of [['fresh','↻ Новый снимок'],['persist','↔ Полное состояние'],['event','+ Только изменения']]){const o=node('option','',t);o.value=v;o.selected=f.mode===v;mode.append(o)}mode.onchange=()=>{f.mode=mode.value;save();refresh()};card.append(mode,button('?',()=>alert('Новый снимок — актуальные позы. Полное состояние — сохраняй одежду до изменения. Только изменения — регистрация NPC.')));add(card,'Промпт','prompt',f,'textarea','Опиши только видимые свойства, например: Track visible held objects.');if(!['scene','wear','npc'].includes(f.id))card.append(button('Удалить',()=>{if(confirm('Удалить поле?')){p.fields=p.fields.filter(x=>x!==f);save();dialog.close();settings();refresh()}}));d.append(card)}d.append(button('+ Добавить поле',()=>{p.fields.push({id:crypto.randomUUID(),name:'Новое поле',tag:'ПОЛЕ_'+p.fields.length,item:'ЗАПИСЬ',mode:'fresh',on:true,prompt:'Track only established visible details.'});save();dialog.close();settings();refresh()}));dialog.append(button('Готово',()=>dialog.close()));dialog.onclose=()=>dialog.remove();document.body.append(dialog);openDialog(dialog)}
 async function separate(){const c=C(),p=profile();if(busy||!enabled()||(p.provider==='active'&&p.together)||!p.write)return;const i=c.chat.length-1,m=c.chat[i];if(!m||m.is_user||m.is_system||Object.keys(parse(m.mes,p)).length)return;const s=scope(),original=m.mes,swipe=m.swipe_id;busy=true;const request=new AbortController();controller=request;try{const prompt=instruction(p,recentSnapshots(i-1,p))+'\nReturn ONLY metadata for this completed scene. The two most recent roleplay posts, oldest to newest:\n'+JSON.stringify(recentPosts(i,p));let result;if(p.provider==='connection'){result=await requestViaProfile(p,prompt,request.signal)}else if(p.provider==='direct'){const response=await fetch(p.endpoint,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(sessionStorage.getItem('vz-key')??'')},body:JSON.stringify({model:p.model,messages:[{role:'user',content:prompt}]}),signal:request.signal});if(!response.ok)throw Error('HTTP '+response.status);result=(await response.json()).choices[0].message.content}else{if(!c.generateQuietPrompt)throw Error('Active connection unavailable');result=await c.generateQuietPrompt({quietPrompt:prompt})}if(request.signal.aborted||!enabled()||scope()!==s||profile()!==p||C().chat[i]!==m||m.mes!==original||m.swipe_id!==swipe)return;const parsed=parse(normalizeMetadataText(result,p),p),blocks=[];for(const f of p.fields.filter(x=>x.on)){const v=parsed[f.id];if(v===undefined)continue;blocks.push(f.item?'⟦'+f.tag+'⟧\n'+Object.entries(v).map(([n,t])=>'⟦'+f.item+':'+n+'⟧ '+t).join('\n')+'\n⟦/'+f.tag+'⟧':'⟦'+f.tag+'⟧ '+v)}if(!blocks.length)throw Error('No valid metadata');m.mes=original.trimEnd()+'\n\n'+blocks.join('\n');if(m.swipes&&m.swipe_id!=null)m.swipes[m.swipe_id]=m.mes;await c.saveChat?.();c.updateMessageBlock?.(i,m);refresh()}catch(e){if(!request.signal.aborted&&e.name!=='AbortError'){console.warn('[Visualizer]',e);notify(String(e.message??e),true)}}finally{busy=false;controller=null}}
 function syncMenu(){const check=document.getElementById('vz-chat-enabled');if(check){check.checked=enabled();check.disabled=typeof C().getCurrentChatId==='function'&&!C().getCurrentChatId();}}
-function init(){const c=C();store();const menu=document.querySelector('#extensions_settings2')??document.querySelector('#extensions_settings');if(menu&&!document.getElementById('vz-menu')){const panel=node('div','vz-menu inline-drawer');panel.id='vz-menu';const head=node('div','inline-drawer-toggle inline-drawer-header');head.tabIndex=0;head.setAttribute('role','button');head.setAttribute('aria-expanded','false');head.append(node('b','','◉ Визуализатор'),node('div','inline-drawer-icon fa-solid fa-circle-chevron-down down'));const content=node('div','vz-menu-content');content.hidden=true;const toggle=()=>{content.hidden=!content.hidden;head.setAttribute('aria-expanded',String(!content.hidden));const icon=head.lastElementChild;icon.classList.toggle('fa-circle-chevron-down',content.hidden);icon.classList.toggle('fa-circle-chevron-up',!content.hidden)};head.addEventListener('click',e=>{e.stopPropagation();toggle()});head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle()}});const label=node('label','vz-menu-check');const check=node('input');check.type='checkbox';check.id='vz-chat-enabled';check.onchange=()=>{meta().enabled=check.checked;if(!check.checked)controller?.abort();save();refresh()};label.append(check,node('span','','Включить в этом чате'));const b=button('⚙ Настройки',settings);b.className='menu_button vz-menu-settings';b.id='vz-settings-button';content.append(label,b);panel.append(head,content);menu.append(panel);syncMenu()}const bus=c.eventSource,types=c.eventTypes??c.event_types;for(const name of ['CHAT_CHANGED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','MESSAGE_DELETED','CHARACTER_MESSAGE_RENDERED','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED']){if(!types?.[name])continue;bus.on(types[name],(type,options,dryRun)=>{if(name==='CHAT_CHANGED'){controller?.abort();selected.clear();document.querySelector('.vz-modal')?.close();running=false}if(name==='MESSAGE_EDITED'){
+function init(){const c=C();store();const menu=document.querySelector('#extensions_settings2')??document.querySelector('#extensions_settings');if(menu&&!document.getElementById('vz-menu')){const panel=node('div','vz-menu inline-drawer');panel.id='vz-menu';const head=node('div','inline-drawer-toggle inline-drawer-header');head.tabIndex=0;head.setAttribute('role','button');head.setAttribute('aria-expanded','false');head.append(node('b','','◉ Визуализатор'),node('div','inline-drawer-icon fa-solid fa-circle-chevron-down down'));const content=node('div','vz-menu-content');content.hidden=true;const toggle=()=>{content.hidden=!content.hidden;head.setAttribute('aria-expanded',String(!content.hidden));const icon=head.lastElementChild;icon.classList.toggle('fa-circle-chevron-down',content.hidden);icon.classList.toggle('fa-circle-chevron-up',!content.hidden)};head.addEventListener('click',e=>{e.stopPropagation();toggle()});head.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle()}});const label=node('label','vz-menu-check');const check=node('input');check.type='checkbox';check.id='vz-chat-enabled';check.onchange=()=>{meta().enabled=check.checked;if(!check.checked)controller?.abort();save();refresh()};label.append(check,node('span','','Включить в этом чате'));const b=button('⚙ Настройки',settings);b.className='menu_button vz-menu-settings';b.id='vz-settings-button';content.append(label,b);panel.append(head,content);menu.append(panel);syncMenu()}const bus=c.eventSource,types=c.eventTypes??c.event_types;for(const name of ['CHAT_CHANGED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','MESSAGE_DELETED','CHARACTER_MESSAGE_RENDERED','MORE_MESSAGES_LOADED','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED']){if(!types?.[name])continue;bus.on(types[name],(type,options,dryRun)=>{if(name==='CHAT_CHANGED'){resetLazyViewport();controller?.abort();selected.clear();document.querySelector('.vz-modal')?.close();running=false}if(name==='MESSAGE_EDITED'){
     const id=Number(type),m=C().chat[id];
     if(m)cached.delete(m);
     if(busy)controller?.abort();
     // SillyTavern is still replacing the editor DOM; MESSAGE_UPDATED follows.
     return;
-}if(name==='MESSAGE_UPDATED'||name==='MESSAGE_SWIPED'||name==='MESSAGE_DELETED'||name==='CHARACTER_MESSAGE_RENDERED'||name==='CHAT_CHANGED'){
+}if(name==='MESSAGE_UPDATED'||name==='MESSAGE_SWIPED'||name==='MESSAGE_DELETED'||name==='CHARACTER_MESSAGE_RENDERED'||name==='MORE_MESSAGES_LOADED'||name==='CHAT_CHANGED'){
     refresh();return;
 }if(name==='GENERATION_STARTED'){if(busy||dryRun||type==='quiet'||type==='impersonate')return;running=true;inject();return}const finished=name==='GENERATION_ENDED'||name==='GENERATION_STOPPED';const wasRunning=running;if(finished)running=false;if(!running||!roleplayGenerating())refresh();if(name==='GENERATION_ENDED'&&wasRunning&&!busy){const p=profile();if(p.provider==='active'&&p.together&&p.write){void persistOutputReplacements(p,[C().chat.length-1]).catch(e=>{console.warn('[Visualizer]',e);notify(String(e.message??e),true)})}else void separate()}})}refresh()}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
