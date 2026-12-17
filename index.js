@@ -24,6 +24,8 @@ const frameCleanups=new WeakMap(),parkedCards=new WeakMap();
 let lazyViewport=null, lazyScheduled=false;
 const LAZY_MARGIN=300;
 const markerBodies=new WeakMap();
+// Everything Visualizer puts into or marks inside a message text.
+const VZ_TEXT_NODES='.vz-root,.vz-marker,.vz-marker-gap,.vz-hidden,.vz-lazy-placeholder';
 let renderRevision=0;
 // The raw message is the source of truth. All readers and writers share these boundaries.
 function fieldRanges(text,f){
@@ -610,10 +612,28 @@ function viewportFor(root,chatKey){
         view.mutations=new MutationObserver(records=>{
             if(lazyViewport!==view)return;
             const isMessage=n=>n.nodeType===1&&(n.matches('.mes[mesid],.mes_text')||!!n.querySelector('.mes[mesid],.mes_text'));
-            if(records.some(r=>[...r.addedNodes,...r.removedNodes].some(isMessage)))scheduleLazyRender();
+            // SillyTavern's updateMessageBlock() and other extensions (HUD, translators,
+            // formatters) replace the inside of .mes_text without any event: the card
+            // and hidden markers vanish until a reload. React only when such a change
+            // removed a Visualizer node or brought markers back, so clicks and
+            // animations of other cards inside the text cost nothing. render() is
+            // idempotent and discards the records of its own changes. The message
+            // being streamed is left to GENERATION_ENDED.
+            const ours=n=>n.nodeType===1&&(n.matches(VZ_TEXT_NODES)||!!n.querySelector(VZ_TEXT_NODES));
+            const marked=n=>n.nodeType===3?n.nodeValue.includes('⟦'):n.nodeType===1&&n.textContent.includes('⟦');
+            let streaming;
+            const rewritten=r=>{
+                if(![...r.removedNodes].some(ours)&&![...r.addedNodes].some(marked))return false;
+                const t=r.target.nodeType===1?r.target:r.target.parentElement;
+                if(!t?.closest||t.closest('.vz-root')||!t.closest('.mes[mesid] .mes_text'))return false;
+                if(streaming===undefined)streaming=roleplayGenerating()?root.querySelector('.mes.last_mes'):null;
+                return !streaming||t.closest('.mes')!==streaming;
+            };
+            if(records.some(r=>[...r.addedNodes,...r.removedNodes].some(isMessage))||records.some(rewritten))scheduleLazyRender();
             for(const r of records)for(const n of r.removedNodes){
-                if(n.nodeType!==1||n.isConnected||!isMessage(n))continue;
-                for(const card of n.querySelectorAll('.vz-root'))disposeCard(card);
+                if(n.nodeType!==1||n.isConnected)continue;
+                if(n.matches('.vz-root'))disposeCard(n);
+                else for(const card of n.querySelectorAll('.vz-root'))disposeCard(card);
             }
         });
         view.mutations.observe(root,{childList:true,subtree:true});
@@ -696,6 +716,11 @@ function render(){
         renderedCards.set(root,{key,raw});
         if(spacer?.parentNode===body)spacer.replaceWith(root);
         else if(root.parentNode!==body)body.append(root);
+    }
+    // Drop the mutation records of this render so it does not schedule itself again;
+    // this pass already reflects the current DOM. Still free removed cards' frames.
+    for(const r of view.mutations?.takeRecords()??[])for(const n of r.removedNodes){
+        if(n.nodeType===1&&!n.isConnected&&n.matches('.vz-root'))disposeCard(n);
     }
 }
 function refresh(){

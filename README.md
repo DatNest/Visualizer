@@ -1,6 +1,6 @@
 # Visualizer · Визуализатор
 
-Add-on helper for SP Imagen. Версия 0.1.16 для SillyTavern.
+Add-on helper for SP Imagen. Версия 0.1.17 для SillyTavern.
 
 ## Установка
 Extensions → Install extension → https://github.com/DatNest/Visualizer → обновить страницу.
